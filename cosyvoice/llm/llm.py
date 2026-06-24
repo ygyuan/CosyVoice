@@ -20,7 +20,8 @@ from torch.nn.utils.rnn import pad_sequence, unpad_sequence
 from cosyvoice.utils.common import IGNORE_ID
 from cosyvoice.transformer.label_smoothing_loss import LabelSmoothingLoss
 from cosyvoice.utils.common import th_accuracy
-
+from cosyvoice.utils.mask import make_pad_mask
+import pdb
 
 class TransformerLM(torch.nn.Module):
     def __init__(
@@ -238,6 +239,30 @@ class Qwen2Encoder(torch.nn.Module):
         new_cache = outs.past_key_values
         return xs, new_cache
 
+    def forward(
+        self,
+        xs: torch.Tensor,
+        masks: torch.Tensor
+    ) -> torch.Tensor:
+        """前向传播函数，对输入进行编码处理。
+
+        Args:
+            xs: 输入张量，形状为 (batch_size, sequence_length, hidden_dim)
+            masks: 每个序列的实际长度，形状为 (batch_size, sequence_length)
+
+        Returns:
+            torch.Tensor: 编码器的最后一层隐藏状态输出，
+                         形状为 (batch_size, sequence_length, hidden_dim)
+        """
+        # pdb.set_trace()
+        outs = self.model(
+            inputs_embeds=xs,
+            attention_mask=masks,
+            output_hidden_states=True,
+            return_dict=True
+        )
+        xs = outs.hidden_states[-1]  # (batch_size, sequence_length, hidden_size)
+        return xs
 
 class Qwen2LM(torch.nn.Module):
     def __init__(
@@ -345,3 +370,59 @@ class Qwen2LM(torch.nn.Module):
             yield top_ids
             out_tokens.append(top_ids)
             lm_input = self.speech_embedding.weight[top_ids].reshape(1, 1, -1)
+
+    def pad_unpad_sequence(self, sos_eos_emb, embedding, text_token, text_token_len, task_id_emb, speech_token, speech_token_len):
+        text_token = unpad_sequence(text_token, text_token_len.cpu(), batch_first=True)
+        speech_token = unpad_sequence(speech_token, speech_token_len.cpu(), batch_first=True)
+        lm_input = [torch.concat([sos_eos_emb.squeeze(dim=0), embedding.squeeze(dim=0), text_token[i], task_id_emb.squeeze(dim=0), speech_token[i], sos_eos_emb.squeeze(dim=0)], dim=0)
+                    for i in range(len(text_token))]
+        lm_input_len = torch.tensor([i.size(0) for i in lm_input], dtype=torch.int32)
+        lm_input = pad_sequence(lm_input, batch_first=True, padding_value=IGNORE_ID)
+        return lm_input, lm_input_len
+
+    def forward(
+        self,
+        batch: dict,
+        device: torch.device,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        """
+        Args:
+            text: (B, L, D)
+            text_lengths: (B,)
+            audio: (B, T, N) or (B, T)
+            audio_lengths: (B,)
+        """
+        text_token = batch['text_token'].to(device)
+        text_token_len = batch['text_token_len'].to(device)
+        speech_token = batch['speech_token'].to(device)
+        speech_token_len = batch['speech_token_len'].to(device)
+        embedding = torch.zeros(1, 0, self.llm_input_size, dtype=text_token.dtype).to(device)
+
+        # 1. prepare llm_target
+        lm_target = [torch.tensor([IGNORE_ID] * (1 + text_token_len[i]) + speech_token[i, :speech_token_len[i]].tolist() +
+                                  [self.speech_token_size] + [IGNORE_ID]) for i in range(text_token.size(0))]
+        # pdb.set_trace()
+        lm_target = pad_sequence(lm_target, batch_first=True, padding_value=IGNORE_ID).to(device)
+
+        # 1. encode text_token
+        text_token = self.llm.model.model.embed_tokens(text_token)
+
+        # 3. eos and task_id
+        sos_eos_emb = self.llm_embedding.weight[self.sos_eos].reshape(1, 1, -1)
+        task_id_emb = self.llm_embedding.weight[self.task_id].reshape(1, 1, -1)
+
+        # 4. encode speech_token
+        speech_token = self.speech_embedding(speech_token)
+
+        # 5. unpad and pad
+        lm_input, lm_input_len = self.pad_unpad_sequence(sos_eos_emb, embedding, text_token, text_token_len,
+                                                     task_id_emb, speech_token, speech_token_len)
+
+        lm_mask = ~make_pad_mask(lm_input_len.to(device), lm_input.size(1))  # (B, T)
+        # 6. run lm forward
+        lm_output = self.llm(lm_input, lm_mask) # (B, T, D)
+        logits = self.llm_decoder(lm_output) # (B, T, C)
+        # pdb.set_trace()
+        loss = self.criterion_ce(logits, lm_target)
+        acc = th_accuracy(logits.view(-1, self.speech_token_size + 3), lm_target, ignore_label=IGNORE_ID)
+        return {'loss': loss, 'acc': acc}

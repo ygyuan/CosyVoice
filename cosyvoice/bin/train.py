@@ -34,7 +34,7 @@ from cosyvoice.utils.train_utils import (
     init_optimizer_and_scheduler,
     init_summarywriter, save_model,
     wrap_cuda_model, check_modify_and_save_config)
-
+import pdb
 
 def get_args():
     parser = argparse.ArgumentParser(description='training your network')
@@ -97,6 +97,9 @@ def main():
     override_dict = {k: None for k in ['llm', 'flow', 'hift', 'hifigan'] if k != args.model}
     if gan is True:
         override_dict.pop('hift')
+    else:
+        override_dict.pop('hifigan')
+    # pdb.set_trace()
     with open(args.config, 'r') as f:
         configs = load_hyperpyyaml(f, overrides=override_dict)
     if gan is True:
